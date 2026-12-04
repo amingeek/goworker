@@ -11,76 +11,74 @@ import (
 	"github.com/amingeek/goworker/internal/task"
 )
 
-func TestDispatcher_ImmediateTaskExecution(t *testing.T) {
+func TestDispatcher_DispatchesReadyTasks(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	q := queue.NewSafeQueue()
-	pool := scheduler.NewWorkerPool(2, 10, 10*time.Millisecond, 50*time.Millisecond, nil, nil)
+	pool := scheduler.NewWorkerPool(2, 10, 10*time.Millisecond, 50*time.Millisecond, nil, nil, nil)
 	dispatcher := scheduler.NewDispatcher(q, pool, 20*time.Millisecond)
 
-	var executed atomic.Bool
-	pool.RegisterHandler("immediate", func(ctx context.Context, payload []byte) error {
-		executed.Store(true)
+	var count int32
+	done := make(chan struct{})
+
+	pool.RegisterHandler("ping", func(ctx context.Context, payload []byte) error {
+		if atomic.AddInt32(&count, 1) == 2 {
+			close(done)
+		}
 		return nil
 	})
 
 	pool.Start(ctx)
 	dispatcher.Start(ctx)
+	defer func() {
+		cancel()
+		dispatcher.Stop()
+		pool.Stop()
+	}()
 
-	job := &task.Task{
-		ID:         "job-now",
-		Type:       "immediate",
-		RunAt:      time.Now(),
-		MaxRetries: 1,
-	}
-	q.Push(job)
+	now := time.Now()
+	q.Push(&task.Task{ID: "t1", Type: "ping", RunAt: now, MaxRetries: 1})
+	q.Push(&task.Task{ID: "t2", Type: "ping", RunAt: now.Add(50 * time.Millisecond), MaxRetries: 1})
 
-	time.Sleep(50 * time.Millisecond)
-
-	dispatcher.Stop()
-	pool.Stop()
-
-	if !executed.Load() {
-		t.Fatal("expected immediate task to be dispatched and executed")
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for tasks, executed=%d", atomic.LoadInt32(&count))
 	}
 }
 
-func TestDispatcher_DelayedTaskExecution(t *testing.T) {
+func TestDispatcher_RespectsFutureRunAt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	q := queue.NewSafeQueue()
-	pool := scheduler.NewWorkerPool(2, 10, 10*time.Millisecond, 50*time.Millisecond, nil, nil)
+	pool := scheduler.NewWorkerPool(2, 10, 10*time.Millisecond, 50*time.Millisecond, nil, nil, nil)
 	dispatcher := scheduler.NewDispatcher(q, pool, 20*time.Millisecond)
 
-	var executed atomic.Bool
-	pool.RegisterHandler("delayed", func(ctx context.Context, payload []byte) error {
-		executed.Store(true)
+	var executed int32
+	pool.RegisterHandler("future", func(ctx context.Context, payload []byte) error {
+		atomic.AddInt32(&executed, 1)
 		return nil
 	})
 
 	pool.Start(ctx)
 	dispatcher.Start(ctx)
+	defer func() {
+		cancel()
+		dispatcher.Stop()
+		pool.Stop()
+	}()
 
-	job := &task.Task{
-		ID:         "job-delayed",
-		Type:       "delayed",
-		RunAt:      time.Now().Add(100 * time.Millisecond),
+	q.Push(&task.Task{
+		ID:         "future-task",
+		Type:       "future",
+		RunAt:      time.Now().Add(500 * time.Millisecond),
 		MaxRetries: 1,
-	}
-	q.Push(job)
+	})
 
-	time.Sleep(40 * time.Millisecond)
-	if executed.Load() {
-		t.Fatal("task was executed prematurely!")
+	time.Sleep(100 * time.Millisecond)
+	if atomic.LoadInt32(&executed) != 0 {
+		t.Fatal("future task executed too early")
 	}
-
-	time.Sleep(90 * time.Millisecond)
-	if !executed.Load() {
-		t.Fatal("task was expected to execute after its delay")
-	}
-
-	dispatcher.Stop()
-	pool.Stop()
 }

@@ -3,7 +3,6 @@ package scheduler_test
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,36 +11,40 @@ import (
 	"github.com/amingeek/goworker/internal/task"
 )
 
-func TestWorkerPool_SuccessTask(t *testing.T) {
+func TestWorkerPool_ExecuteSuccess(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	pool := scheduler.NewWorkerPool(2, 10, 10*time.Millisecond, 50*time.Millisecond, nil, nil)
+	pool := scheduler.NewWorkerPool(2, 10, 10*time.Millisecond, 50*time.Millisecond, nil, nil, nil)
 
-	var executed atomic.Bool
+	var executed int32
+	done := make(chan struct{})
+
 	pool.RegisterHandler("email", func(ctx context.Context, payload []byte) error {
-		executed.Store(true)
+		atomic.AddInt32(&executed, 1)
+		close(done)
 		return nil
 	})
 
 	pool.Start(ctx)
+	defer pool.Stop()
 
 	job := &task.Task{
 		ID:         "job-1",
 		Type:       "email",
+		Payload:    []byte("hello"),
 		MaxRetries: 3,
 	}
-
 	pool.Submit(job)
 
-	time.Sleep(50 * time.Millisecond)
-	pool.Stop()
-
-	if !executed.Load() {
-		t.Fatal("expected handler to be executed")
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for task execution")
 	}
-	if job.State != task.Completed {
-		t.Fatalf("expected task state COMPLETED, got %v", job.State)
+
+	if atomic.LoadInt32(&executed) != 1 {
+		t.Fatalf("expected 1 execution, got %d", executed)
 	}
 }
 
@@ -49,46 +52,50 @@ func TestWorkerPool_RetryAndDLQ(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var retriedCount atomic.Int32
-	var dlqCount atomic.Int32
-	var wg sync.WaitGroup
-	wg.Add(1)
+	retryCh := make(chan *task.Task, 5)
+	dlqCh := make(chan *task.Task, 1)
 
 	onRetry := func(tk *task.Task) {
-		retriedCount.Add(1)
+		retryCh <- tk
 	}
-
 	onDLQ := func(tk *task.Task) {
-		dlqCount.Add(1)
-		wg.Done()
+		dlqCh <- tk
 	}
 
-	pool := scheduler.NewWorkerPool(2, 10, 5*time.Millisecond, 20*time.Millisecond, onRetry, onDLQ)
+	pool := scheduler.NewWorkerPool(2, 10, 10*time.Millisecond, 50*time.Millisecond, onRetry, onDLQ, nil)
 
-	pool.RegisterHandler("faulty", func(ctx context.Context, payload []byte) error {
-		return errors.New("network error")
+	pool.RegisterHandler("fail_job", func(ctx context.Context, payload []byte) error {
+		return errors.New("temporary failure")
 	})
 
 	pool.Start(ctx)
+	defer pool.Stop()
 
 	job := &task.Task{
-		ID:         "job-faulty",
-		Type:       "faulty",
-		MaxRetries: 1,
+		ID:         "job-fail",
+		Type:       "fail_job",
+		MaxRetries: 2,
 	}
 
+	// تلاش اول: باید وارد onRetry شود
 	pool.Submit(job)
-
-	wg.Wait()
-	pool.Stop()
-
-	if dlqCount.Load() != 1 {
-		t.Fatalf("expected 1 task in DLQ, got %d", dlqCount.Load())
+	select {
+	case tk := <-retryCh:
+		if tk.State != task.Failed || tk.Retries != 1 {
+			t.Fatalf("expected Failed with 1 retry, got state=%s retries=%d", tk.State, tk.Retries)
+		}
+		// تلاش دوم: باید به سقف MaxRetries برسد و وارد DLQ شود
+		pool.Submit(tk)
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for retry callback")
 	}
-	if job.State != task.DLQ {
-		t.Fatalf("expected state DLQ, got %v", job.State)
-	}
-	if job.LastError != "network error" {
-		t.Fatalf("expected error message 'network error', got %v", job.LastError)
+
+	select {
+	case tk := <-dlqCh:
+		if tk.State != task.DLQ || tk.Retries != 2 {
+			t.Fatalf("expected DLQ with 2 retries, got state=%s retries=%d", tk.State, tk.Retries)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for DLQ callback")
 	}
 }

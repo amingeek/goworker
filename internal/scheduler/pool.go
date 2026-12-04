@@ -3,9 +3,11 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
+	"github.com/amingeek/goworker/internal/storage"
 	"github.com/amingeek/goworker/internal/task"
 	"github.com/amingeek/goworker/pkg/retry"
 )
@@ -20,9 +22,10 @@ type WorkerPool struct {
 	maxDelay  time.Duration
 	onRetry   func(t *task.Task)
 	onDLQ     func(t *task.Task)
+	store     storage.Store
 }
 
-func NewWorkerPool(workers, queueSize int, baseDelay, maxDelay time.Duration, onRetry, onDLQ func(t *task.Task)) *WorkerPool {
+func NewWorkerPool(workers, queueSize int, baseDelay, maxDelay time.Duration, onRetry, onDLQ func(t *task.Task), store storage.Store) *WorkerPool {
 	return &WorkerPool{
 		workers:   workers,
 		taskQueue: make(chan *task.Task, queueSize),
@@ -31,6 +34,16 @@ func NewWorkerPool(workers, queueSize int, baseDelay, maxDelay time.Duration, on
 		maxDelay:  maxDelay,
 		onRetry:   onRetry,
 		onDLQ:     onDLQ,
+		store:     store,
+	}
+}
+
+func (p *WorkerPool) persistState(ctx context.Context, t *task.Task) {
+	if p.store == nil {
+		return
+	}
+	if err := p.store.UpdateTask(ctx, t); err != nil {
+		log.Printf("[STORAGE] failed to update task %s: %v", t.ID, err)
 	}
 }
 
@@ -79,6 +92,7 @@ func (p *WorkerPool) execute(ctx context.Context, t *task.Task) {
 	if !exists {
 		t.State = task.DLQ
 		t.LastError = fmt.Sprintf("no handler registered for task type: %s", t.Type)
+		p.persistState(ctx, t)
 		if p.onDLQ != nil {
 			p.onDLQ(t)
 		}
@@ -86,11 +100,13 @@ func (p *WorkerPool) execute(ctx context.Context, t *task.Task) {
 	}
 
 	t.State = task.Running
+	p.persistState(ctx, t)
 	err := handler(ctx, t.Payload)
 
 	if err == nil {
 		t.State = task.Completed
 		t.LastError = ""
+		p.persistState(ctx, t)
 		return
 	}
 
@@ -99,6 +115,7 @@ func (p *WorkerPool) execute(ctx context.Context, t *task.Task) {
 
 	if t.Retries >= t.MaxRetries {
 		t.State = task.DLQ
+		p.persistState(ctx, t)
 		if p.onDLQ != nil {
 			p.onDLQ(t)
 		}
@@ -108,7 +125,7 @@ func (p *WorkerPool) execute(ctx context.Context, t *task.Task) {
 	t.State = task.Failed
 	delay := retry.CalculateBackoff(t.Retries, p.baseDelay, p.maxDelay)
 	t.RunAt = time.Now().Add(delay)
-
+	p.persistState(ctx, t)
 	if p.onRetry != nil {
 		p.onRetry(t)
 	}

@@ -91,9 +91,9 @@ goworker/
 - [x] **Phase 3: Worker Pool & Engine Dispatcher**
   - [x] Goroutine worker pool with channel buffering.
   - [x] Context cancellation and OS signal trapping (`SIGINT`, `SIGTERM`).
-- [ ] **Phase 4: SQLite WAL Persistence & Crash Recovery**
-  - [ ] Outbox pattern implementation for local durability.
-  - [ ] Recovery on boot for uncompleted tasks.
+- [x] **Phase 4: SQLite WAL Persistence & Crash Recovery**
+  - [x] Outbox pattern implementation for local durability.
+  - [x] Recovery on boot for uncompleted tasks.
 - [ ] **Phase 5: CLI & Prometheus Observability**
 
 ---

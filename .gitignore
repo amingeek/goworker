@@ -1,0 +1,11 @@
+# SQLite database files
+*.db
+*.db-wal
+*.db-shm
+
+# IDE
+.idea/
+.vscode/
+
+# Binaries
+goworker
