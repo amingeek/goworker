@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,10 +16,18 @@ import (
 	"github.com/amingeek/goworker/internal/scheduler"
 	"github.com/amingeek/goworker/internal/storage"
 	"github.com/amingeek/goworker/internal/task"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 func main() {
-	store, err := storage.NewSQLiteStore("goworker.db")
+
+	workers := flag.Int("workers", 3, "number of concurrent workers")
+	dbPath := flag.String("db", "goworker.db", "path to SQLite database file")
+	metricsAddr := flag.String("metrics-addr", ":9090", "address for Prometheus metrics server")
+	demo := flag.Bool("demo", false, "enqueue a sample task on startup")
+	flag.Parse()
+
+	store, err := storage.NewSQLiteStore(*dbPath)
 	if err != nil {
 		log.Fatalf("failed to init storage: %v", err)
 	}
@@ -36,7 +47,7 @@ func main() {
 
 	base := 100 * time.Millisecond
 	delay := 2 * time.Second
-	WorkerPool := scheduler.NewWorkerPool(3, 10, base, delay, onRetry, onDLQ, store)
+	WorkerPool := scheduler.NewWorkerPool(*workers, 10, base, delay, onRetry, onDLQ, store)
 	Dispatcher := scheduler.NewDispatcher(NewQueue, WorkerPool, 50*time.Millisecond)
 
 	WorkerPool.RegisterHandler("email", func(ctx context.Context, payload []byte) error {
@@ -60,31 +71,54 @@ func main() {
 	WorkerPool.Start(ctx)
 	Dispatcher.Start(ctx)
 
-	now := time.Now()
-	newTask := &task.Task{
-		ID:         fmt.Sprintf("task-%d", now.Unix()),
-		Type:       "email",
-		Payload:    []byte("test@example.com"),
-		State:      task.Pending,
-		RunAt:      now.Add(10 * time.Second),
-		CreatedAt:  now,
-		MaxRetries: 3,
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+
+	metricsSrv := &http.Server{
+		Addr:    *metricsAddr,
+		Handler: mux,
 	}
-	if err := store.SaveTask(ctx, newTask); err != nil {
-		log.Fatalf("failed to save task: %v", err)
+
+	go func() {
+		log.Printf("Metrics server listening on %s/metrics", *metricsAddr)
+		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[METRICS] server error: %v", err)
+		}
+	}()
+
+	if *demo {
+		now := time.Now()
+		newTask := &task.Task{
+			ID:         fmt.Sprintf("task-%d", now.Unix()),
+			Type:       "email",
+			Payload:    []byte("test@example.com"),
+			State:      task.Pending,
+			RunAt:      now.Add(10 * time.Second),
+			CreatedAt:  now,
+			MaxRetries: 3,
+		}
+		if err := store.SaveTask(ctx, newTask); err != nil {
+			log.Fatalf("failed to save task: %v", err)
+		}
+		NewQueue.Push(newTask)
 	}
-	NewQueue.Push(newTask)
 
 	log.Println("GoWorker is running. Press Ctrl+C to exit.")
-
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
 	<-sigCh
-
 	log.Println("\nShutdown signal received. Shutting down...")
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("[METRICS] shutdown error: %v", err)
+	}
+
 	cancel()
 	Dispatcher.Stop()
 	WorkerPool.Stop()
 	log.Println("GoWorker stopped cleanly.")
+
 }

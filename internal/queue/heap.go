@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/amingeek/goworker/internal/metrics"
 	"github.com/amingeek/goworker/internal/task"
 )
 
@@ -56,6 +57,8 @@ func (q *SafeQueue) Push(t *task.Task) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	heap.Push(&q.pq, t)
+	metrics.TasksEnqueued.Inc()
+	metrics.QueueLength.Inc()
 }
 
 func (q *SafeQueue) PopReady() *task.Task {
@@ -69,6 +72,8 @@ func (q *SafeQueue) PopReady() *task.Task {
 	if !q.pq[0].IsReady() {
 		return nil
 	}
+
+	metrics.QueueLength.Dec()
 
 	return heap.Pop(&q.pq).(*task.Task)
 }

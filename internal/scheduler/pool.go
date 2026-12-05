@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/amingeek/goworker/internal/metrics"
 	"github.com/amingeek/goworker/internal/storage"
 	"github.com/amingeek/goworker/internal/task"
 	"github.com/amingeek/goworker/pkg/retry"
@@ -96,17 +97,22 @@ func (p *WorkerPool) execute(ctx context.Context, t *task.Task) {
 		if p.onDLQ != nil {
 			p.onDLQ(t)
 		}
+		metrics.TasksProcessed.WithLabelValues(t.Type, "dlq").Inc()
 		return
 	}
 
 	t.State = task.Running
 	p.persistState(ctx, t)
+
+	start := time.Now()
 	err := handler(ctx, t.Payload)
+	metrics.TaskDuration.WithLabelValues(t.Type).Observe(time.Since(start).Seconds())
 
 	if err == nil {
 		t.State = task.Completed
 		t.LastError = ""
 		p.persistState(ctx, t)
+		metrics.TasksProcessed.WithLabelValues(t.Type, "completed").Inc()
 		return
 	}
 
@@ -119,6 +125,7 @@ func (p *WorkerPool) execute(ctx context.Context, t *task.Task) {
 		if p.onDLQ != nil {
 			p.onDLQ(t)
 		}
+		metrics.TasksProcessed.WithLabelValues(t.Type, "dlq").Inc()
 		return
 	}
 
@@ -129,4 +136,6 @@ func (p *WorkerPool) execute(ctx context.Context, t *task.Task) {
 	if p.onRetry != nil {
 		p.onRetry(t)
 	}
+	metrics.TasksProcessed.WithLabelValues(t.Type, "failed").Inc()
+	return
 }
