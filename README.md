@@ -94,7 +94,7 @@ goworker/
 - [x] **Phase 4: SQLite WAL Persistence & Crash Recovery**
   - [x] Outbox pattern implementation for local durability.
   - [x] Recovery on boot for uncompleted tasks.
-- [ ] **Phase 5: CLI & Prometheus Observability**
+- [x] **Phase 5: CLI & Prometheus Observability**
 
 ---
 
@@ -105,7 +105,20 @@ Run all unit tests and verify thread safety with Go's race detector:
 ```bash
 go test -v -race ./...
 ```
+## 🧪 Run
 
+Run project with demo:
+
+```
+## 🚀 Running GoWorker
+
+```bash
+go run cmd/worker/main.go -workers=5 -db=goworker.db -metrics-addr=:9090 -demo
+Inspect live Prometheus metrics:
+
+Bash
+curl -s http://localhost:9090/metrics | grep goworker
+```
 ---
 
 ## 👤 Author
